@@ -20,7 +20,9 @@ pub(crate) fn probe_client_builder() -> ClientBuilder {
     backend_client_builder(DEFAULT_POOL_IDLE_TIMEOUT_SECS).pool_max_idle_per_host(1)
 }
 
-const DRAIN_LIMIT: usize = 64 * 1024;
+/// Bound fan-out within each round, independently of the idle pool limits.
+pub(crate) const MAX_CONCURRENT_PROBES: usize = 32;
+pub(crate) const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Preserve the status even if a discarded body is truncated, slow or too large.
@@ -30,12 +32,12 @@ pub(crate) async fn discard_body(mut response: Response) -> StatusCode {
     let status = response.status();
     if response
         .content_length()
-        .is_some_and(|n| n > DRAIN_LIMIT as u64)
+        .is_some_and(|n| n > MAX_PROBE_BODY_BYTES as u64)
     {
         return status;
     }
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-        let mut remaining = DRAIN_LIMIT;
+        let mut remaining = MAX_PROBE_BODY_BYTES;
         while let Ok(Some(chunk)) = response.chunk().await {
             if chunk.len() >= remaining {
                 break;
@@ -72,8 +74,8 @@ mod tests {
     #[tokio::test]
     async fn drain_stops_at_chunk_limit_without_polling_the_tail() {
         let chunks = stream::iter([
-            Ok::<_, io::Error>(Bytes::from(vec![0; DRAIN_LIMIT / 2])),
-            Ok(Bytes::from(vec![0; DRAIN_LIMIT / 2])),
+            Ok::<_, io::Error>(Bytes::from(vec![0; MAX_PROBE_BODY_BYTES / 2])),
+            Ok(Bytes::from(vec![0; MAX_PROBE_BODY_BYTES / 2])),
         ])
         .chain(stream::poll_fn(|_| panic!("read past drain limit")));
         let res = response(reqwest::Body::wrap_stream(chunks));

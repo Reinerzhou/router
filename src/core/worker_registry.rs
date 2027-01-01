@@ -353,40 +353,10 @@ impl WorkerRegistry {
     /// Start a health checker for all workers in the registry
     /// This should be called once after the registry is populated with workers
     pub fn start_health_checker(&self, check_interval_secs: u64) -> crate::core::HealthChecker {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_clone = shutdown.clone();
-        let workers_ref = self.workers.clone();
-
-        let handle = tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(tokio::time::Duration::from_secs(check_interval_secs));
-
-            loop {
-                interval.tick().await;
-
-                // Check for shutdown signal
-                if shutdown_clone.load(Ordering::Acquire) {
-                    tracing::debug!("Registry health checker shutting down");
-                    break;
-                }
-
-                // Get all workers from registry
-                let workers: Vec<Arc<dyn crate::core::Worker>> = workers_ref
-                    .iter()
-                    .map(|entry| entry.value().clone())
-                    .collect();
-
-                // Perform health checks
-                for worker in &workers {
-                    let _ = worker.check_health_async().await; // Use async version directly
-                }
-            }
-        });
-
-        crate::core::HealthChecker::new(handle, shutdown)
+        let workers = self.workers.clone();
+        crate::core::HealthChecker::spawn(check_interval_secs, move || {
+            workers.iter().map(|entry| entry.value().clone()).collect()
+        })
     }
 }
 
@@ -413,6 +383,38 @@ mod tests {
     use super::*;
     use crate::core::{CircuitBreakerConfig, WorkerFactory};
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn dropping_checker_cancels_pending_probe() {
+        use tokio::{
+            io::AsyncReadExt,
+            time::{timeout, Duration},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::new(crate::core::BasicWorker::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            WorkerType::Regular,
+        )));
+        let checker = registry.start_health_checker(60);
+        let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 256];
+        assert!(
+            timeout(Duration::from_secs(1), socket.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap()
+                > 0
+        );
+        drop(checker);
+        timeout(Duration::from_secs(1), socket.read_to_end(&mut Vec::new()))
+            .await
+            .expect("health request outlived the checker")
+            .unwrap();
+    }
 
     #[test]
     fn test_worker_registry() {

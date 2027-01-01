@@ -1,8 +1,8 @@
-use super::http_client::{probe_client_builder, send_for_status};
+use super::http_client::{probe_client_builder, send_for_status, MAX_CONCURRENT_PROBES};
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
-use futures;
+use futures_util::{stream, StreamExt};
 use serde_json;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -833,7 +833,8 @@ impl<'a> Drop for WorkerLoadGuard<'a> {
     }
 }
 
-/// Health checker handle with graceful shutdown
+/// Owns the background task. Dropping this handle cancels in-flight checks.
+#[must_use = "keep the health checker alive for as long as probes should run"]
 pub struct HealthChecker {
     handle: tokio::task::JoinHandle<()>,
     shutdown: Arc<AtomicBool>,
@@ -853,73 +854,80 @@ impl HealthChecker {
         Self { handle, shutdown }
     }
 
-    /// Shutdown the health checker gracefully
-    pub async fn shutdown(self) {
+    pub(crate) fn spawn(
+        check_interval_secs: u64,
+        snapshot: impl Fn() -> Vec<Arc<dyn Worker>> + Send + 'static,
+    ) -> Self {
+        let handle = tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(tokio::time::Duration::from_secs(check_interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                // Check independent hosts concurrently. Ranks on one host share
+                // its idle connection but retain their own health thresholds.
+                let mut hosts = std::collections::HashMap::<String, Vec<_>>::new();
+                for worker in snapshot() {
+                    hosts
+                        .entry(worker.base_url().to_owned())
+                        .or_default()
+                        .push(worker);
+                }
+                stream::iter(hosts.into_values())
+                    .for_each_concurrent(MAX_CONCURRENT_PROBES, |workers| async move {
+                        for worker in workers {
+                            let was_healthy = worker.is_healthy();
+                            let result = worker.check_health_async().await;
+                            if was_healthy != worker.is_healthy() {
+                                match result {
+                                    Ok(()) => {
+                                        tracing::info!("Worker {} is now healthy", worker.url())
+                                    }
+                                    Err(e) => tracing::warn!(
+                                        "Worker {} health check failed: {}",
+                                        worker.url(),
+                                        e
+                                    ),
+                                }
+                            }
+                        }
+                    })
+                    .await;
+            }
+        });
+        Self::new(handle, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn cancel(&self) {
         self.shutdown.store(true, Ordering::Release);
-        let _ = self.handle.await;
+        self.handle.abort();
+    }
+
+    /// Cancel pending probes and wait for the task to release its resources.
+    pub async fn shutdown(mut self) {
+        self.cancel();
+        let _ = (&mut self.handle).await;
+    }
+}
+
+impl Drop for HealthChecker {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
 /// Start an async background health checker for a collection of workers
 pub fn start_health_checker(
-    workers: std::sync::Arc<std::sync::RwLock<Vec<std::sync::Arc<dyn Worker>>>>,
+    workers: Arc<std::sync::RwLock<Vec<Arc<dyn Worker>>>>,
     check_interval_secs: u64,
 ) -> HealthChecker {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_clone = shutdown.clone();
-
-    let handle = tokio::spawn(async move {
-        let mut interval =
-            tokio::time::interval(tokio::time::Duration::from_secs(check_interval_secs));
-
-        loop {
-            interval.tick().await;
-
-            // Check for shutdown signal
-            if shutdown_clone.load(Ordering::Acquire) {
-                tracing::debug!("Health checker shutting down");
-                break;
-            }
-
-            // Check health of all workers
-            let workers_to_check = match workers.read() {
-                Ok(guard) => guard.clone(),
-                Err(poisoned) => {
-                    tracing::error!("Worker lock poisoned: {}", poisoned);
-                    continue;
-                }
-            };
-
-            // Perform health checks concurrently
-            let health_checks = workers_to_check.iter().map(|worker| {
-                let worker_url = worker.url().to_string();
-                let was_healthy = worker.is_healthy();
-
-                async move {
-                    match worker.check_health_async().await {
-                        Ok(_) => {
-                            if !was_healthy {
-                                tracing::info!("Worker {} is now healthy", worker_url);
-                            }
-                        }
-                        Err(e) => {
-                            if was_healthy {
-                                tracing::warn!("Worker {} health check failed: {}", worker_url, e);
-                            } else {
-                                // Worker was already unhealthy, log at debug level
-                                tracing::debug!("Worker {} remains unhealthy: {}", worker_url, e);
-                            }
-                        }
-                    }
-                }
-            });
-
-            // Execute all health checks concurrently
-            futures::future::join_all(health_checks).await;
+    HealthChecker::spawn(check_interval_secs, move || match workers.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => {
+            tracing::error!("Worker lock poisoned: {}", poisoned);
+            Vec::new()
         }
-    });
-
-    HealthChecker { handle, shutdown }
+    })
 }
 
 #[cfg(test)]

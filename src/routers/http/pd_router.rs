@@ -2,7 +2,7 @@
 // This module handles routing for disaggregated prefill-decode systems
 use super::dp_utils;
 use super::pd_types::PDRouterError;
-use super::worker_load::fetch_worker_load;
+use super::worker_load::{fetch_worker_loads, LoadScope};
 use crate::core::http_client::{discard_body, send_for_status};
 use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerFactory,
@@ -88,24 +88,6 @@ impl PdRouterBase {
         }
 
         (results, errors)
-    }
-
-    // Helper to get prefill worker URLs
-    fn get_prefill_worker_urls(&self) -> Vec<String> {
-        self.worker_registry
-            .get_prefill_workers()
-            .iter()
-            .map(|w| w.url().to_string())
-            .collect()
-    }
-
-    // Helper to get decode worker URLs
-    fn get_decode_worker_urls(&self) -> Vec<String> {
-        self.worker_registry
-            .get_decode_workers()
-            .iter()
-            .map(|w| w.url().to_string())
-            .collect()
     }
 
     /// Start profiling on a backend server
@@ -644,12 +626,6 @@ impl PdRouterBase {
             ctx.worker_registry.register(worker);
         }
 
-        // Get all workers from registry for health check
-        let all_workers = ctx.worker_registry.get_all();
-        let all_urls: Vec<String> = all_workers
-            .iter()
-            .map(|worker| worker.url().to_string())
-            .collect();
         // At least one prefill and one decode are up
         if !prefill_workers_urls.is_empty() {
             crate::routers::http::router::Router::wait_for_healthy_workers(
@@ -669,41 +645,11 @@ impl PdRouterBase {
             .await?;
         }
 
-        // Initialize cache-aware policies with workers from registry
-        // Note: We need to get workers by type and convert to Box<dyn Worker> for CacheAwarePolicy
-        // This is a temporary workaround until CacheAwarePolicy is updated to work with Arc<dyn Worker>
-        // TODO: Update CacheAwarePolicy to accept Arc<dyn Worker> instead of Box<dyn Worker>
-
         // Set up background load monitoring for power-of-two selection
         let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
         let worker_loads = Arc::new(rx);
 
-        // Get policies from registry to check if we need load monitoring
-        let prefill_policy = ctx.policy_registry.get_prefill_policy();
-        let decode_policy = ctx.policy_registry.get_decode_policy();
-
-        let load_monitor_handle =
-            if prefill_policy.name() == "power_of_two" || decode_policy.name() == "power_of_two" {
-                let monitor_urls = all_urls.clone();
-                let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
-                let monitor_client = ctx.client.clone();
-                let prefill_policy_clone = Arc::clone(&prefill_policy);
-                let decode_policy_clone = Arc::clone(&decode_policy);
-
-                Some(Arc::new(tokio::spawn(async move {
-                    Self::monitor_worker_loads_with_client(
-                        monitor_urls,
-                        tx,
-                        monitor_interval,
-                        monitor_client,
-                        prefill_policy_clone,
-                        decode_policy_clone,
-                    )
-                    .await;
-                })))
-            } else {
-                None
-            };
+        let load_monitor_handle = LoadScope::PrefillDecode.start_monitor(ctx, tx);
 
         // Note: Health checking is now handled centrally by RouterManager
         // Individual routers no longer need to manage health checkers
@@ -818,54 +764,6 @@ impl PdRouterBase {
         Ok(available_workers[selected_idx].clone())
     }
 
-    // Background task to monitor worker loads with shared client
-    async fn monitor_worker_loads_with_client(
-        worker_urls: Vec<String>,
-        tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
-        interval_secs: u64,
-        client: Client,
-        prefill_policy: Arc<dyn LoadBalancingPolicy>,
-        decode_policy: Arc<dyn LoadBalancingPolicy>,
-    ) {
-        loop {
-            let mut loads = HashMap::new();
-
-            let futures: Vec<_> = worker_urls
-                .iter()
-                .map(|url| {
-                    let client = client.clone();
-                    let url = url.clone();
-                    async move {
-                        let load = fetch_worker_load(&client, &url).await.unwrap_or(0);
-                        (url, load)
-                    }
-                })
-                .collect();
-
-            let results = futures_util::future::join_all(futures).await;
-
-            for (url, load) in results {
-                loads.insert(url, load);
-            }
-
-            debug!("Worker loads updated: {:?}", loads);
-
-            // Update both policies with current loads
-            prefill_policy.update_loads(&loads);
-            decode_policy.update_loads(&loads);
-
-            // Check if receiver is still active
-            if tx.send(loads).is_err() {
-                info!("Load monitor receiver dropped, shutting down monitor task");
-                break;
-            }
-
-            tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-        }
-    }
-}
-
-impl PdRouterBase {
     pub async fn add_worker(&self, _worker_url: &str) -> Result<String, String> {
         // For PD router, we don't support adding workers via this generic method
         Err(
@@ -1115,29 +1013,20 @@ impl PdRouterBase {
         let mut loads = HashMap::new();
         let mut errors = Vec::new();
 
-        // Process prefill workers
-        let prefill_urls = self.get_prefill_worker_urls();
-        for worker_url in prefill_urls {
-            match fetch_worker_load(&self.client, &worker_url).await {
-                Some(load) => {
-                    loads.insert(format!("prefill_{}", worker_url), load);
+        let workers = LoadScope::PrefillDecode.workers(&self.worker_registry);
+        let results = fetch_worker_loads(&self.client, &workers).await;
+        for worker in workers {
+            let role = match worker.worker_type() {
+                WorkerType::Prefill { .. } => "prefill",
+                WorkerType::Decode => "decode",
+                WorkerType::Regular => continue,
+            };
+            let url = worker.url();
+            match results.get(url) {
+                Some(&load) => {
+                    loads.insert(format!("{role}_{url}"), load);
                 }
-                None => {
-                    errors.push(format!("Failed to get load from prefill {}", worker_url));
-                }
-            }
-        }
-
-        // Process decode workers
-        let decode_urls = self.get_decode_worker_urls();
-        for worker_url in decode_urls {
-            match fetch_worker_load(&self.client, &worker_url).await {
-                Some(load) => {
-                    loads.insert(format!("decode_{}", worker_url), load);
-                }
-                None => {
-                    errors.push(format!("Failed to get load from decode {}", worker_url));
-                }
+                None => errors.push(format!("Failed to get load from {role} {url}")),
             }
         }
 

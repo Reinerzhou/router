@@ -1,7 +1,7 @@
 use super::load_tracking::{RunningLoadGuard, TrackedBodyStream};
-use super::worker_load::fetch_worker_load;
+use super::worker_load::{fetch_worker_loads, LoadScope};
 use crate::config::types::RetryConfig;
-use crate::core::http_client::{probe_client_builder, send_for_status};
+use crate::core::http_client::{probe_client_builder, send_for_status, MAX_CONCURRENT_PROBES};
 use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
@@ -148,27 +148,7 @@ impl Router {
         let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
         let worker_loads = Arc::new(rx);
 
-        // Check if default policy is power_of_two for load monitoring
-        let default_policy = ctx.policy_registry.get_default_policy();
-        let load_monitor_handle = if default_policy.name() == "power_of_two" {
-            let monitor_urls = worker_urls.clone();
-            let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
-            let policy_clone = default_policy.clone();
-            let client_clone = ctx.client.clone();
-
-            Some(Arc::new(tokio::spawn(async move {
-                Self::monitor_worker_loads(
-                    monitor_urls,
-                    tx,
-                    monitor_interval,
-                    policy_clone,
-                    client_clone,
-                )
-                .await;
-            })))
-        } else {
-            None
-        };
+        let load_monitor_handle = LoadScope::Regular.start_monitor(ctx, tx);
 
         Ok(Router {
             worker_registry: ctx.worker_registry.clone(),
@@ -212,127 +192,54 @@ impl Router {
             );
         }
 
-        // Perform health check asynchronously
-        Self::wait_for_healthy_workers_async(
-            worker_urls,
-            worker_startup_timeout_secs,
-            worker_startup_check_interval_secs,
-        )
-        .await
-    }
-
-    async fn wait_for_healthy_workers_async(
-        worker_urls: &[String],
-        worker_startup_timeout_secs: u64,
-        worker_startup_check_interval_secs: u64,
-    ) -> Result<(), String> {
-        // Extract unique base URLs (hosts) for health checks
-        // This deduplicates DP-aware URLs like http://host:8081@0, @1, @2, @3
-        // to only check http://host:8081 once
+        use futures_util::{stream, StreamExt};
         use std::collections::HashSet;
-        let mut unique_hosts = HashSet::new();
-        let mut host_to_workers: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
 
-        for url in worker_urls {
-            // Extract base URL by removing @rank suffix if present
-            let base_url = if let Some(at_pos) = url.rfind('@') {
-                url[..at_pos].to_string()
-            } else {
-                url.clone()
-            };
-
-            unique_hosts.insert(base_url.clone());
-            host_to_workers
-                .entry(base_url)
-                .or_default()
-                .push(url.clone());
-        }
-
-        let unique_hosts_vec: Vec<String> = unique_hosts.into_iter().collect();
-
-        info!(
-            "Waiting for {} unique hosts (representing {} workers) to become healthy (timeout: {}s)",
-            unique_hosts_vec.len(),
-            worker_urls.len(),
-            worker_startup_timeout_secs
-        );
-
-        let start_time = std::time::Instant::now();
+        let hosts: HashSet<_> = worker_urls
+            .iter()
+            .map(|url| dp_utils::parse_worker_url(url).0)
+            .collect();
         let client = probe_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
-        loop {
-            if start_time.elapsed() > Duration::from_secs(worker_startup_timeout_secs) {
-                error!(
-                    "Timeout {}s waiting for hosts {:?} to become healthy. Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
-                    worker_startup_timeout_secs, unique_hosts_vec
-                );
-                return Err(format!(
-                    "Timeout {}s waiting for hosts {:?} to become healthy. Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
-                    worker_startup_timeout_secs, unique_hosts_vec
-                ));
-            }
-
-            // Perform health checks only on unique hosts (not per DP rank)
-            let mut health_checks = Vec::new();
-            for base_url in &unique_hosts_vec {
-                let client_clone = client.clone();
-                let url_clone = base_url.clone();
-
-                let check_health = tokio::spawn(async move {
-                    let health_url = format!("{}/health", url_clone);
-                    match send_for_status(client_clone.get(&health_url)).await {
-                        Ok(status) if status.is_success() => None,
-                        Ok(status) => Some((url_clone, format!("status: {}", status))),
-                        Err(_) => Some((url_clone, "not ready".to_string())),
-                    }
-                });
-
-                health_checks.push(check_health);
-            }
-
-            // Wait for all health checks to complete
-            let results = futures::future::join_all(health_checks).await;
-
-            let mut unhealthy_hosts = Vec::new();
-            let mut healthy_host_count = 0;
-
-            for result in results {
-                match result {
-                    Ok(None) => {
-                        healthy_host_count += 1;
-                        // Host is healthy
-                    }
-                    Ok(Some((url, reason))) => {
-                        unhealthy_hosts.push((url, reason));
-                    }
-                    Err(e) => {
-                        unhealthy_hosts.push(("unknown".to_string(), format!("task error: {}", e)));
+        // Startup requires one healthy host. Keep probes in this future so
+        // success, timeout or cancellation also drops the outstanding requests.
+        let wait_for_one = async {
+            loop {
+                let mut checks = stream::iter(hosts.clone())
+                    .map(|host| {
+                        let request = client.get(format!("{host}/health"));
+                        async move {
+                            match send_for_status(request).await {
+                                Ok(status) if status.is_success() => return true,
+                                Ok(status) => {
+                                    debug!("Worker {host} health check returned {status}")
+                                }
+                                Err(err) => debug!("Worker {host} health check failed: {err}"),
+                            }
+                            false
+                        }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_PROBES);
+                while let Some(healthy) = checks.next().await {
+                    if healthy {
+                        return;
                     }
                 }
-            }
-
-            if healthy_host_count > 0 {
-                info!(
-                    "{} out of {} unique hosts are healthy (representing {} workers)",
-                    healthy_host_count,
-                    unique_hosts_vec.len(),
-                    worker_urls.len()
-                );
-                return Ok(());
-            } else {
                 debug!(
-                   "Waiting for at least 1 of {} unique hosts to become healthy ({} unhealthy: {:?})",
-                    unique_hosts_vec.len(),
-                    unhealthy_hosts.len(),
-                    unhealthy_hosts
+                    "Waiting for at least one of {} hosts to be healthy",
+                    hosts.len()
                 );
                 tokio::time::sleep(Duration::from_secs(worker_startup_check_interval_secs)).await;
             }
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(worker_startup_timeout_secs), wait_for_one)
+            .await
+            .map_err(|_| format!(
+                "Timeout {worker_startup_timeout_secs}s waiting for hosts {hosts:?} to become healthy. Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value"
+            ))
     }
 
     fn select_first_worker(&self) -> Result<String, String> {
@@ -910,62 +817,13 @@ impl Router {
     }
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
-        let start_time = std::time::Instant::now();
-        let client = probe_client_builder()
-            .timeout(Duration::from_secs(self.worker_startup_timeout_secs))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-        loop {
-            if start_time.elapsed() > Duration::from_secs(self.worker_startup_timeout_secs) {
-                error!(
-                    "Timeout {}s waiting for worker {} to become healthy. Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
-                    self.worker_startup_timeout_secs, worker_url
-                );
-                return Err(format!(
-                    "Timeout {}s waiting for worker {} to become healthy. Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
-                    self.worker_startup_timeout_secs, worker_url
-                ));
-            }
-
-            match send_for_status(client.get(format!("{}/health", worker_url))).await {
-                Ok(status) => {
-                    if status.is_success() {
-                        return self.register_worker_unchecked(worker_url);
-                    } else {
-                        debug!(
-                            "Worker {} health check pending - status: {}",
-                            worker_url, status
-                        );
-                        // if the url does not have http or https prefix, warn users
-                        if !worker_url.starts_with("http://") && !worker_url.starts_with("https://")
-                        {
-                            warn!("The worker url {} does not have http or https prefix. Please add the prefix to the url.", worker_url);
-                        }
-
-                        tokio::time::sleep(Duration::from_secs(
-                            self.worker_startup_check_interval_secs,
-                        ))
-                        .await;
-                        continue;
-                    }
-                }
-                Err(e) => {
-                    debug!("Worker {} health check pending - error: {}", worker_url, e);
-
-                    // if the url does not have http or https prefix, warn users
-                    if !worker_url.starts_with("http://") && !worker_url.starts_with("https://") {
-                        warn!("The worker url {} does not have http or https prefix. Please add the prefix to the url.", worker_url);
-                    }
-
-                    tokio::time::sleep(Duration::from_secs(
-                        self.worker_startup_check_interval_secs,
-                    ))
-                    .await;
-                    continue;
-                }
-            }
-        }
+        Self::wait_for_healthy_workers(
+            &[worker_url.to_owned()],
+            self.worker_startup_timeout_secs,
+            self.worker_startup_check_interval_secs,
+        )
+        .await?;
+        self.register_worker_unchecked(worker_url)
     }
 
     /// Register a worker without waiting for its HTTP server to become healthy.
@@ -1102,75 +960,6 @@ impl Router {
                 }
             }
         }
-    }
-
-    async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {
-        let worker_url = if self.intra_node_data_parallel_size > 1 {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                Ok(tup) => tup,
-                Err(e) => {
-                    error!("Failed to extract dp_rank: {}", e);
-                    return None;
-                }
-            };
-            worker_url_prefix
-        } else {
-            worker_url
-        };
-
-        fetch_worker_load(&self.client, worker_url).await
-    }
-
-    // Background task to monitor worker loads
-    async fn monitor_worker_loads(
-        worker_urls: Vec<String>,
-        tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
-        interval_secs: u64,
-        policy: Arc<dyn LoadBalancingPolicy>,
-        client: Client,
-    ) {
-        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
-
-        loop {
-            interval.tick().await;
-
-            let mut loads = HashMap::new();
-            for url in &worker_urls {
-                if let Some(load) = Self::get_worker_load_static(&client, url).await {
-                    loads.insert(url.clone(), load);
-                }
-            }
-
-            if !loads.is_empty() {
-                // Update policy with new loads
-                policy.update_loads(&loads);
-
-                // Send to watchers
-                if let Err(e) = tx.send(loads) {
-                    error!("Failed to send load update: {}", e);
-                }
-            }
-        }
-    }
-
-    // Static version of get_worker_load for use in monitoring task
-    async fn get_worker_load_static(client: &reqwest::Client, worker_url: &str) -> Option<isize> {
-        let worker_url = if worker_url.contains("@") {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                Ok(tup) => tup,
-                Err(e) => {
-                    debug!("Failed to extract dp_rank: {}", e);
-                    return None;
-                }
-            };
-            worker_url_prefix
-        } else {
-            worker_url
-        };
-
-        fetch_worker_load(client, worker_url).await
     }
 
     async fn build_rerank_response(
@@ -1412,12 +1201,12 @@ impl RouterTrait for Router {
     }
 
     async fn get_worker_loads(&self) -> Response {
-        let urls = self.get_worker_urls();
+        let workers = LoadScope::Regular.workers(&self.worker_registry);
+        let results = fetch_worker_loads(&self.client, &workers).await;
         let mut loads = Vec::new();
-
-        // Get loads from all workers
-        for url in &urls {
-            let load = self.get_worker_load(url).await.unwrap_or(-1);
+        for worker in workers {
+            let url = worker.url();
+            let load = results.get(url).copied().unwrap_or(-1);
             loads.push(serde_json::json!({
                 "worker": url,
                 "load": load
@@ -1634,6 +1423,26 @@ mod tests {
     use super::*;
     use crate::config::PolicyConfig;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn dropping_router_stops_empty_load_monitor() {
+        let config = crate::config::RouterConfig {
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 1,
+            },
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 64, None, vec![]).unwrap(),
+        );
+        let router = Router::new(vec![], &ctx).await.unwrap();
+        let handle = router._load_monitor_handle.clone().unwrap();
+        drop(router);
+        tokio::time::timeout(Duration::from_secs(1), Arc::try_unwrap(handle).unwrap())
+            .await
+            .expect("load monitor outlived the router")
+            .unwrap();
+    }
 
     fn create_test_router(policy_config: PolicyConfig, worker_urls: &[&str]) -> Router {
         let worker_registry = Arc::new(WorkerRegistry::new());
@@ -2439,6 +2248,21 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         (format!("http://{}", addr), handle)
+    }
+
+    #[tokio::test]
+    async fn checked_registration_deadline_includes_retry_sleep() {
+        let (url, server) = start_delayed_healthy_mock_server(Duration::from_secs(10)).await;
+        let mut router = create_test_router(PolicyConfig::RoundRobin, &[]);
+        router.worker_startup_timeout_secs = 1;
+        router.worker_startup_check_interval_secs = 30;
+        let err = tokio::time::timeout(Duration::from_secs(2), router.add_worker(&url))
+            .await
+            .expect("registration slept past its startup deadline")
+            .unwrap_err();
+        assert!(err.contains("Timeout"));
+        assert!(router.get_worker_urls().is_empty());
+        server.abort();
     }
 
     #[tokio::test]
