@@ -11,6 +11,7 @@ use super::load_tracking::{RunningLoadGuard, TrackedBodyStream};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError};
 use crate::config::{LMDeployMigrationProtocol, LMDeployRdmaConfig, LMDeployRdmaLinkType};
+use crate::core::http_client::{backend_client_builder, send_for_status};
 use crate::core::Worker;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
@@ -130,16 +131,15 @@ impl Drop for PrefillCacheGuard {
                     )
                 };
                 let url = format!("{}/distserve/{}", prefill_base_url, path);
-                let result = client.post(&url).json(&body).send().await;
+                let result = send_for_status(client.post(&url).json(&body)).await;
                 match result {
-                    Ok(response) if response.status().is_success() => {
+                    Ok(status) if status.is_success() => {
                         debug!("Released preserved prefill session {}", session_id);
                     }
-                    Ok(response) => {
+                    Ok(status) => {
                         warn!(
                             "Failed to release prefill session {}: status {}",
-                            session_id,
-                            response.status()
+                            session_id, status
                         );
                     }
                     Err(error) => {
@@ -198,7 +198,7 @@ impl LMDeployPDRouter {
             LMDeployMigrationProtocol::Nvlink => None,
         };
 
-        let http_client = reqwest::Client::builder()
+        let http_client = backend_client_builder(ctx.router_config.pool_idle_timeout_secs)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
             .build()
@@ -752,16 +752,11 @@ impl LMDeployPDRouter {
             ),
         ] {
             let url = format!("{}/distserve/p2p_drop_connect", local);
-            if let Err(error) = self
-                .http_client
-                .post(&url)
-                .json(&json!({
-                    "engine_id": local, "remote_engine_id": remote,
-                    "engine_epoch": epoch, "remote_engine_epoch": remote_epoch,
-                }))
-                .send()
-                .await
-            {
+            let request = self.http_client.post(&url).json(&json!({
+                "engine_id": local, "remote_engine_id": remote,
+                "engine_epoch": epoch, "remote_engine_epoch": remote_epoch,
+            }));
+            if let Err(error) = send_for_status(request).await {
                 debug!("Best-effort P2P drop failed for {}: {}", url, error);
             }
         }

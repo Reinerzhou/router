@@ -44,6 +44,15 @@ class TestRouterArgs:
         assert args.disable_retries is False
         assert args.disable_circuit_breaker is False
 
+    def test_pool_idle_timeout(self):
+        assert parse_router_args([]).pool_idle_timeout_secs == 2
+        assert (
+            parse_router_args(["--pool-idle-timeout-secs", "0"]).pool_idle_timeout_secs
+            == 0
+        )
+        with pytest.raises(ValueError, match="pool-idle-timeout-secs"):
+            RouterArgs(pool_idle_timeout_secs=-1)._validate_router_args()
+
     def test_parse_selector_valid(self):
         """Test parsing valid selector arguments."""
         # Test single key-value pair

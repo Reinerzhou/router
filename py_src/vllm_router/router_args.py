@@ -89,6 +89,7 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     disable_circuit_breaker: bool = False
+    pool_idle_timeout_secs: int = 2
 
     @staticmethod
     def add_cli_args(
@@ -356,6 +357,12 @@ class RouterArgs:
             default=RouterArgs.request_timeout_secs,
             help="Request timeout in seconds",
         )
+        parser.add_argument(
+            f"--{prefix}pool-idle-timeout-secs",
+            type=int,
+            default=RouterArgs.pool_idle_timeout_secs,
+            help="Idle timeout for backend HTTP connections in seconds. Zero disables pooling.",
+        )
         # Retry configuration
         parser.add_argument(
             f"--{prefix}retry-max-retries",
@@ -521,6 +528,8 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if self.pool_idle_timeout_secs < 0:
+            raise ValueError("--pool-idle-timeout-secs must be non-negative")
         # Validate configuration based on mode
         if self.vllm_pd_disaggregation:
             # Validate PD configuration - skip URL requirements if using service discovery

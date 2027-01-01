@@ -1,3 +1,4 @@
+use super::http_client::{probe_client_builder, send_for_status};
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
@@ -9,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 
 // Shared HTTP client for worker operations (health checks, server info, etc.)
 static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    probe_client_builder()
         .timeout(std::time::Duration::from_secs(30)) // Default timeout, overridden per request
         .build()
         .expect("Failed to create worker HTTP client")
@@ -397,10 +398,9 @@ impl Worker for BasicWorker {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
-                match WORKER_CLIENT.get(&health_url).timeout(timeout).send().await {
-                    Ok(response) => response.status().is_success(),
-                    Err(_) => false,
-                }
+                send_for_status(WORKER_CLIENT.get(&health_url).timeout(timeout))
+                    .await
+                    .is_ok_and(|status| status.is_success())
             }
         };
 

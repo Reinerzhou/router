@@ -65,6 +65,7 @@ struct Router {
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
     request_timeout_secs: u64,
+    pool_idle_timeout_secs: u64,
     request_id_headers: Option<Vec<String>>,
     vllm_pd_disaggregation: bool,
     vllm_discovery_address: Option<String>,
@@ -257,6 +258,7 @@ impl Router {
             connection_mode: config::ConnectionMode::Http,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            pool_idle_timeout_secs: self.pool_idle_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
@@ -391,6 +393,7 @@ impl Router {
         lmdeploy_rdma_link_type = String::from("roce"),
         lmdeploy_with_gdr = true,
         lmdeploy_dummy_prefill = false,
+        pool_idle_timeout_secs = config::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -458,6 +461,7 @@ impl Router {
         lmdeploy_rdma_link_type: String,
         lmdeploy_with_gdr: bool,
         lmdeploy_dummy_prefill: bool,
+        pool_idle_timeout_secs: u64,
     ) -> PyResult<Self> {
         Ok(Router {
             host,
@@ -524,6 +528,7 @@ impl Router {
             lmdeploy_rdma_link_type,
             lmdeploy_with_gdr,
             lmdeploy_dummy_prefill,
+            pool_idle_timeout_secs,
         })
     }
 

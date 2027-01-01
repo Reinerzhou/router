@@ -112,6 +112,7 @@ LMDeploy 单请求和 Router 已有的 vLLM batch 格式。`extract_text_for_rou
 
 | Flag | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
+| `--pool-idle-timeout-secs` | u64 | 2 | 后端 HTTP 连接池的空闲超时秒数，设为 0 可禁用主客户端和 LMDeploy PD 控制客户端的连接复用 |
 | `--lmdeploy-pd-disaggregation` | bool | false | 启用 LMDeploy PD 分离模式 |
 | `--prefill` | Vec | - | prefill 节点 URL（复用 vLLM PD 的 flag） |
 | `--decode` | Vec | - | decode 节点 URL（复用 vLLM PD 的 flag） |
@@ -119,6 +120,15 @@ LMDeploy 单请求和 Router 已有的 vLLM batch 格式。`extract_text_for_rou
 | `--lmdeploy-rdma-link-type` | enum | roce | RDMA 链路类型：roce/ib |
 | `--lmdeploy-disable-gdr` | bool | false | 禁用 GPU Direct RDMA |
 | `--lmdeploy-dummy-prefill` | bool | false | 是否使用 dummy prefill |
+
+主客户端和 LMDeploy PD 控制客户端分别维护连接池，每个后端地址最多保留 500 条空闲连接。
+建议将空闲超时设得比后端 HTTP keep-alive 更短。超时仅影响空闲连接，定时清理可能晚于
+设定值，不会截断正在生成的请求或 SSE 流。健康检查使用独立客户端，固定空闲超时为 2 秒，
+每个后端地址最多保留 1 条空闲连接。
+
+健康检查、失败的 `/get_load` 查询和只需状态码的 PD 清理请求会尝试读完小响应体，
+便于 HTTP/1.1 复用连接。读取预算为 64 KiB、100 毫秒，超限或读取失败时保留原状态码。
+已知长度超过预算的响应直接丢弃。正常推理、流式响应和成功的负载查询沿用各自的读取逻辑。
 
 RDMA 设备选择不通过 Router 请求传递。DLSlime 请使用
 `SLIME_VISIBLE_DEVICES`，Mooncake 使用 LMDeploy 后端发现的 RDMA 网卡。

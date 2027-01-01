@@ -2,6 +2,8 @@
 // This module handles routing for disaggregated prefill-decode systems
 use super::dp_utils;
 use super::pd_types::PDRouterError;
+use super::worker_load::fetch_worker_load;
+use crate::core::http_client::{discard_body, send_for_status};
 use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerFactory,
     WorkerRegistry, WorkerType,
@@ -16,7 +18,7 @@ use axum::{
     Json,
 };
 use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,16 +71,14 @@ impl PdRouterBase {
             // Extract base URL if DP-aware format (e.g., http://127.0.0.1:8081@0 → http://127.0.0.1:8081)
             let (base_url, _) = super::dp_utils::parse_worker_url(&worker_url);
             let url = format!("{}/{}", base_url, endpoint);
-            match self.client.post(&url).send().await {
-                Ok(res) if res.status().is_success() => {
+            match send_for_status(self.client.post(&url)).await {
+                Ok(status) if status.is_success() => {
                     results.push(format!("{} {}: OK", worker_type, worker_url));
                 }
-                Ok(res) => {
+                Ok(status) => {
                     errors.push(format!(
                         "{} {} returned status: {}",
-                        worker_type,
-                        worker_url,
-                        res.status()
+                        worker_type, worker_url, status
                     ));
                 }
                 Err(e) => {
@@ -114,15 +114,14 @@ impl PdRouterBase {
         let (base_url, _) = super::dp_utils::parse_worker_url(worker_url);
 
         let url = format!("{}/start_profile", base_url);
-        match self.client.post(&url).send().await {
-            Ok(res) if res.status().is_success() => {
+        match send_for_status(self.client.post(&url)).await {
+            Ok(status) if status.is_success() => {
                 info!("Started profiling on {}", base_url);
             }
-            Ok(res) => {
+            Ok(status) => {
                 warn!(
                     "Failed to start profiling on {}: status {}",
-                    base_url,
-                    res.status()
+                    base_url, status
                 );
             }
             Err(e) => {
@@ -137,15 +136,14 @@ impl PdRouterBase {
         let (base_url, _) = super::dp_utils::parse_worker_url(worker_url);
 
         let url = format!("{}/stop_profile", base_url);
-        match self.client.post(&url).send().await {
-            Ok(res) if res.status().is_success() => {
+        match send_for_status(self.client.post(&url)).await {
+            Ok(status) if status.is_success() => {
                 info!("Stopped profiling on {}", base_url);
             }
-            Ok(res) => {
+            Ok(status) => {
                 warn!(
                     "Failed to stop profiling on {}: status {}",
-                    base_url,
-                    res.status()
+                    base_url, status
                 );
             }
             Err(e) => {
@@ -215,9 +213,8 @@ impl PdRouterBase {
                 }
             }
             Ok(res) => {
-                let status = StatusCode::from_u16(res.status().as_u16())
-                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                (status, format!("{} server returned status: ", res.status())).into_response()
+                let status = discard_body(res).await;
+                (status, format!("{} server returned status: ", status)).into_response()
             }
             Err(e) => {
                 error!("Failed to proxy request server: {}", e);
@@ -839,7 +836,7 @@ impl PdRouterBase {
                     let client = client.clone();
                     let url = url.clone();
                     async move {
-                        let load = get_worker_load(&client, &url).await.unwrap_or(0);
+                        let load = fetch_worker_load(&client, &url).await.unwrap_or(0);
                         (url, load)
                     }
                 })
@@ -864,41 +861,6 @@ impl PdRouterBase {
             }
 
             tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-        }
-    }
-}
-
-// Helper functions
-
-async fn get_worker_load(client: &Client, worker_url: &str) -> Option<isize> {
-    match client.get(format!("{}/get_load", worker_url)).send().await {
-        Ok(res) if res.status().is_success() => match res.bytes().await {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(data) => data
-                    .get("load")
-                    .and_then(|v| v.as_i64())
-                    .map(|v| v as isize),
-                Err(e) => {
-                    debug!("Failed to parse load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Err(e) => {
-                debug!("Failed to read load response from {}: {}", worker_url, e);
-                None
-            }
-        },
-        Ok(res) => {
-            debug!(
-                "Worker {} returned non-success status: {}",
-                worker_url,
-                res.status()
-            );
-            None
-        }
-        Err(e) => {
-            debug!("Failed to get load from {}: {}", worker_url, e);
-            None
         }
     }
 }
@@ -988,27 +950,28 @@ impl PdRouterBase {
 
         let prefill_url = format!("{}/health_generate", prefill_base_url);
         let (prefill_result, decode_result) = tokio::join!(
-            self.client.get(&prefill_url).send(),
-            self.client
-                .get(format!("{}/health_generate", decode_base_url))
-                .send()
+            send_for_status(self.client.get(&prefill_url)),
+            send_for_status(
+                self.client
+                    .get(format!("{}/health_generate", decode_base_url))
+            )
         );
 
         // Check results
         let mut errors = Vec::new();
 
         match prefill_result {
-            Ok(res) if res.status().is_success() => {
+            Ok(status) if status.is_success() => {
                 debug!(
                     "Health generate passed for prefill server: {}",
                     prefill.url()
                 );
             }
-            Ok(res) => {
+            Ok(status) => {
                 errors.push(format!(
                     "Prefill {} returned status {}",
                     prefill.url(),
-                    res.status()
+                    status
                 ));
             }
             Err(e) => {
@@ -1017,14 +980,14 @@ impl PdRouterBase {
         }
 
         match decode_result {
-            Ok(res) if res.status().is_success() => {
+            Ok(status) if status.is_success() => {
                 debug!("Health generate passed for decode server: {}", decode.url());
             }
-            Ok(res) => {
+            Ok(status) => {
                 errors.push(format!(
                     "Decode {} returned status {}",
                     decode.url(),
-                    res.status()
+                    status
                 ));
             }
             Err(e) => {
@@ -1155,7 +1118,7 @@ impl PdRouterBase {
         // Process prefill workers
         let prefill_urls = self.get_prefill_worker_urls();
         for worker_url in prefill_urls {
-            match get_worker_load(&self.client, &worker_url).await {
+            match fetch_worker_load(&self.client, &worker_url).await {
                 Some(load) => {
                     loads.insert(format!("prefill_{}", worker_url), load);
                 }
@@ -1168,7 +1131,7 @@ impl PdRouterBase {
         // Process decode workers
         let decode_urls = self.get_decode_worker_urls();
         for worker_url in decode_urls {
-            match get_worker_load(&self.client, &worker_url).await {
+            match fetch_worker_load(&self.client, &worker_url).await {
                 Some(load) => {
                     loads.insert(format!("decode_{}", worker_url), load);
                 }

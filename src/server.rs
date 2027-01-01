@@ -1,6 +1,9 @@
 use crate::{
     config::{HistoryBackend, RouterConfig, TraceConfig},
-    core::{WorkerRegistry, WorkerType},
+    core::{
+        http_client::{backend_client_builder, send_for_status},
+        WorkerRegistry, WorkerType,
+    },
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
     metrics::{self, PrometheusConfig},
@@ -580,15 +583,13 @@ async fn authorize_request(
 
     let mut validated = false;
     for url in validation_urls {
-        match state
+        let request = state
             .context
             .client
             .get(url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-        {
-            Ok(response) if response.status() == StatusCode::OK => {
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        match send_for_status(request).await {
+            Ok(StatusCode::OK) => {
                 validated = true;
                 break;
             }
@@ -1216,9 +1217,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     );
 
     println!("DEBUG: Creating HTTP client");
-    let client = Client::builder()
-        .pool_idle_timeout(Some(Duration::from_secs(50)))
-        .pool_max_idle_per_host(500)
+    let client = backend_client_builder(config.router_config.pool_idle_timeout_secs)
         .timeout(Duration::from_secs(config.request_timeout_secs))
         .connect_timeout(Duration::from_secs(10))
         .tcp_nodelay(true)

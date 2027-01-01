@@ -21,6 +21,9 @@ pub struct RouterConfig {
     pub max_payload_size: usize,
     /// Request timeout in seconds
     pub request_timeout_secs: u64,
+    /// Idle lifetime of pooled backend connections. Zero disables pooling.
+    #[serde(default = "default_pool_idle_timeout_secs")]
+    pub pool_idle_timeout_secs: u64,
     /// Worker startup timeout in seconds
     pub worker_startup_timeout_secs: u64,
     /// Worker health check interval in seconds
@@ -88,6 +91,12 @@ fn default_profile_timeout_secs() -> u64 {
 
 fn default_history_backend() -> HistoryBackend {
     HistoryBackend::Memory
+}
+
+pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
+
+fn default_pool_idle_timeout_secs() -> u64 {
+    DEFAULT_POOL_IDLE_TIMEOUT_SECS
 }
 
 fn default_intra_node_data_parallel_size() -> usize {
@@ -554,6 +563,7 @@ impl Default for RouterConfig {
             port: 3001,
             max_payload_size: 536_870_912, // 512MB
             request_timeout_secs: 1800,    // 30 minutes
+            pool_idle_timeout_secs: DEFAULT_POOL_IDLE_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 30,
             intra_node_data_parallel_size: 1,
@@ -661,6 +671,7 @@ mod tests {
         assert_eq!(config.port, 3001);
         assert_eq!(config.max_payload_size, 536_870_912);
         assert_eq!(config.request_timeout_secs, 1800);
+        assert_eq!(config.pool_idle_timeout_secs, 2);
         assert_eq!(config.worker_startup_timeout_secs, 600);
         assert_eq!(config.worker_startup_check_interval_secs, 30);
         assert!(config.discovery.is_none());
@@ -718,6 +729,20 @@ mod tests {
         // discovery and metrics are None in Default implementation
         assert!(deserialized.discovery.is_none());
         assert!(deserialized.metrics.is_none());
+    }
+
+    #[test]
+    fn pool_timeout_defaults_for_legacy_config_and_preserves_zero() {
+        let mut value = serde_json::to_value(RouterConfig::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("pool_idle_timeout_secs");
+        let legacy: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(legacy.pool_idle_timeout_secs, 2);
+        value["pool_idle_timeout_secs"] = 0.into();
+        let disabled: RouterConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(disabled.pool_idle_timeout_secs, 0);
     }
 
     // ============= RoutingMode Tests =============
@@ -1313,6 +1338,7 @@ mod tests {
             port: 3000,
             max_payload_size: 1048576,
             request_timeout_secs: 120,
+            pool_idle_timeout_secs: DEFAULT_POOL_IDLE_TIMEOUT_SECS,
             worker_startup_timeout_secs: 60,
             worker_startup_check_interval_secs: 5,
             intra_node_data_parallel_size: 1,
@@ -1379,6 +1405,7 @@ mod tests {
             port: 3001,
             max_payload_size: 536870912,
             request_timeout_secs: 300,
+            pool_idle_timeout_secs: DEFAULT_POOL_IDLE_TIMEOUT_SECS,
             worker_startup_timeout_secs: 180,
             worker_startup_check_interval_secs: 15,
             intra_node_data_parallel_size: 1,
@@ -1436,6 +1463,7 @@ mod tests {
             port: 8888,
             max_payload_size: 1024 * 1024 * 512, // 512MB
             request_timeout_secs: 900,
+            pool_idle_timeout_secs: DEFAULT_POOL_IDLE_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 20,
             intra_node_data_parallel_size: 1,

@@ -1,5 +1,7 @@
 use super::load_tracking::{RunningLoadGuard, TrackedBodyStream};
+use super::worker_load::fetch_worker_load;
 use crate::config::types::RetryConfig;
+use crate::core::http_client::{probe_client_builder, send_for_status};
 use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
@@ -257,7 +259,7 @@ impl Router {
         );
 
         let start_time = std::time::Instant::now();
-        let client = reqwest::Client::builder()
+        let client = probe_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
@@ -282,14 +284,9 @@ impl Router {
 
                 let check_health = tokio::spawn(async move {
                     let health_url = format!("{}/health", url_clone);
-                    match client_clone.get(&health_url).send().await {
-                        Ok(res) => {
-                            if res.status().is_success() {
-                                None
-                            } else {
-                                Some((url_clone, format!("status: {}", res.status())))
-                            }
-                        }
+                    match send_for_status(client_clone.get(&health_url)).await {
+                        Ok(status) if status.is_success() => None,
+                        Ok(status) => Some((url_clone, format!("status: {}", status))),
                         Err(_) => Some((url_clone, "not ready".to_string())),
                     }
                 });
@@ -914,7 +911,7 @@ impl Router {
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         let start_time = std::time::Instant::now();
-        let client = reqwest::Client::builder()
+        let client = probe_client_builder()
             .timeout(Duration::from_secs(self.worker_startup_timeout_secs))
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
@@ -931,15 +928,14 @@ impl Router {
                 ));
             }
 
-            match client.get(format!("{}/health", worker_url)).send().await {
-                Ok(res) => {
-                    if res.status().is_success() {
+            match send_for_status(client.get(format!("{}/health", worker_url))).await {
+                Ok(status) => {
+                    if status.is_success() {
                         return self.register_worker_unchecked(worker_url);
                     } else {
                         debug!(
                             "Worker {} health check pending - status: {}",
-                            worker_url,
-                            res.status()
+                            worker_url, status
                         );
                         // if the url does not have http or https prefix, warn users
                         if !worker_url.starts_with("http://") && !worker_url.starts_with("https://")
@@ -1123,41 +1119,7 @@ impl Router {
             worker_url
         };
 
-        match self
-            .client
-            .get(format!("{}/get_load", worker_url))
-            .send()
-            .await
-        {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Failed to read load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Ok(res) => {
-                debug!(
-                    "Worker {} returned non-success status: {}",
-                    worker_url,
-                    res.status()
-                );
-                None
-            }
-            Err(e) => {
-                debug!("Failed to get load from {}: {}", worker_url, e);
-                None
-            }
-        }
+        fetch_worker_load(&self.client, worker_url).await
     }
 
     // Background task to monitor worker loads
@@ -1208,36 +1170,7 @@ impl Router {
             worker_url
         };
 
-        match client.get(format!("{}/get_load", worker_url)).send().await {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Failed to read load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Ok(res) => {
-                debug!(
-                    "Worker {} returned non-success status: {}",
-                    worker_url,
-                    res.status()
-                );
-                None
-            }
-            Err(e) => {
-                debug!("Failed to get load from {}: {}", worker_url, e);
-                None
-            }
-        }
+        fetch_worker_load(client, worker_url).await
     }
 
     async fn build_rerank_response(
@@ -1456,18 +1389,16 @@ impl RouterTrait for Router {
                 worker_url
             };
             let request_builder = self.client.post(format!("{}/flush_cache", worker_url));
-            tasks.push(request_builder.send());
+            tasks.push(send_for_status(request_builder));
         }
 
         // Wait for all responses
         let results = futures_util::future::join_all(tasks).await;
 
         // Check if all succeeded
-        let all_success = results.iter().all(|r| {
-            r.as_ref()
-                .map(|res| res.status().is_success())
-                .unwrap_or(false)
-        });
+        let all_success = results
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|status| status.is_success()));
 
         if all_success {
             (StatusCode::OK, "Cache flushed on all servers").into_response()

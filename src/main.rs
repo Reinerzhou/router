@@ -259,6 +259,10 @@ struct CliArgs {
     #[arg(long, default_value_t = 1800)]
     request_timeout_secs: u64,
 
+    /// Idle timeout for backend HTTP connections in seconds. Zero disables pooling.
+    #[arg(long, default_value_t = vllm_router_rs::config::DEFAULT_POOL_IDLE_TIMEOUT_SECS)]
+    pool_idle_timeout_secs: u64,
+
     /// Maximum number of concurrent requests allowed
     #[arg(long, default_value_t = 32768)]
     max_concurrent_requests: usize,
@@ -581,6 +585,7 @@ impl CliArgs {
             port: self.port,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            pool_idle_timeout_secs: self.pool_idle_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
